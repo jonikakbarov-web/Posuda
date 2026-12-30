@@ -45,7 +45,7 @@
     const mine = read('posuda-c-' + d.token, {}), map = {};
     let kind;
     if (action === 'doc.accept') { kind = 'a'; for (const x of a.items) map[x.id] = num(x.got, 'получено'); mine.got = map; }
-    else if (action === 'doc.return') { kind = 'r'; for (const x of a.items) map[x.id] = num(x.qty, 'возврат'); if (!Object.values(map).some(n => n)) throw new Error('Укажите, сколько возвращаете'); mine.claimed = map; }
+    else if (action === 'doc.return') { kind = 'r'; for (const x of a.items) map[x.id] = num(x.qty, 'возврат'); mine.claimed = map; }
     else throw new Error('Это действие только для склада');
     mine.reply = BASE + '#r=' + await pack({t:d.token, k:kind, i:map});
     write('posuda-c-' + d.token, mine);

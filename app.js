@@ -158,7 +158,7 @@ function renderDoc() {
   const rows = grouped(d.items, (i,n) => {
     const got = i.got ?? i.qty, lost = i.received ? got - i.good - i.damaged : 0, style = `style="--c:${COLORS[i.category]}" data-item="${i.id}"`;
     if (mode === 'accept') return `<div class="row" ${style} data-qty="${i.qty}">${head(i,n,'выдано: '+i.qty)}<div class="field"><label class="line"><input type="checkbox" data-f="check" style="width:22px;height:22px"> получил</label><span class="mute">фактически:</span>${step('got', i.qty, i.name)}</div></div>`;
-    if (mode === 'return') { const max = got - i.good - i.damaged; return `<div class="row" ${style} data-max="${max}">${head(i,n,`у вас: ${max}`)}<div class="field"><span>Возвращаю</span>${step('qty', max, i.name)}</div></div>`; }
+    if (mode === 'return') { const max = got - i.good - i.damaged; return `<div class="row" ${style} data-max="${max}" data-back data-loss="${i.loss_price}">${head(i,n,`у вас: ${max}`)}<div class="field"><span>Возвращаю</span>${step('qty', max, i.name)}</div>${max ? '<div class="calc"></div><div class="btns"><button type="button" class="danger" data-act="lost">Утеряно всё (вернуть 0)</button></div>' : ''}</div>`; }
     if (mode === 'receive') {
       const dm = i.damaged, good = i.claimed != null ? Math.min(got - dm, i.good + i.claimed) : i.received ? i.good : got - dm;
       return `<div class="row" ${style} data-got="${got}" data-loss="${i.loss_price}" data-dmg="${i.damage_price}">${head(i,n,`получено: ${got}${i.claimed != null ? ` · клиент отдаёт: ${i.claimed}` : ''}`)}
@@ -168,6 +168,7 @@ function renderDoc() {
     let info = `выдано: ${i.qty}` + (i.got != null ? ` · принято: ${i.got}` : '') + (i.received ? ` · целым: ${i.good}` : '');
     if (lost) info += `<br><span class="bad">Утеряно ${lost} ${i.unit} × ${money(i.loss_price)} = ${money(lost*i.loss_price)}</span>`;
     if (i.damaged) info += `<br><span class="bad">Повреждено ${i.damaged} × ${money(i.damage_price)} = ${money(i.damaged*i.damage_price)}</span>`;
+    if (i.claimed != null) { const gone = got - i.good - i.damaged - i.claimed; info += ` · отдаёт: ${i.claimed}`; if (gone > 0) info += `<br><span class="bad">Отмечено утерянным ${gone} ${i.unit} × ${money(i.loss_price)} = ${money(gone*i.loss_price)}</span>`; }
     if (i.damage_photo) info += `<br><a href="${esc(i.damage_photo)}" target="_blank" rel="noopener">фото повреждения</a>`;
     return `<div class="row ${i.got != null && i.got !== i.qty ? 'diff' : ''}" ${style}>${head(i,n,info)}</div>`;
   });
@@ -181,7 +182,7 @@ function renderDoc() {
   if (!staff && d.reply && mode !== 'return') extra = `<div class="card"><b>Отправьте ответ складу</b><div class="mute">Без этого склад не увидит вашу отметку.</div>${shareRow(`Ответ по выдаче №${d.id}\n${d.reply}`)}</div>`;
   $('#view').innerHTML = `<div class="btns"><button data-act="back" ${staff ? '' : 'hidden'}>← Назад</button></div>${totalsCard(d)}${extra}${mode==='receive'?'<h2>Приёмка возврата</h2>':''}${rows}`;
   if (mode === 'accept') { document.querySelectorAll('[data-item]').forEach(recalc); acceptBar(); }
-  else if (mode === 'return') bar('Отдал складу', () => send('doc.return', 'Отправлено складу'));
+  else if (mode === 'return') { document.querySelectorAll('[data-item]').forEach(recalc); returnBar(); }
   else if (mode === 'receive') { document.querySelectorAll('[data-item]').forEach(recalc); bar('Принял возврат', () => send('doc.receive', 'Возврат принят'), 'ok'); }
   else if (!staff && (['with_client','returned'].includes(d.status) || (d.status.startsWith('closed') && t.lost))) bar('Вернуть', () => { doc.returning = true; render(); });
 }
@@ -192,9 +193,18 @@ function acceptBar() {
     send('doc.accept', 'Приёмка подтверждена');
   }, diff ? 'main' : 'ok');
 }
+function returnBar() {
+  let lost = 0; for (const r of document.querySelectorAll('[data-back]')) lost += Number(r.dataset.max) - Number(r.querySelector('[data-f=qty]').value);
+  bar(lost ? `Отправить: утеряно ${lost} шт` : 'Отдал складу', e => { if (!lost || armed(e.currentTarget)) send('doc.return', 'Отправлено складу'); }, lost ? 'main lostbar' : 'main');
+}
 function recalc(row) {
   const v = f => Number(row.querySelector(`[data-f=${f}]`)?.value || 0);
   if (row.dataset.qty) row.classList.toggle('diff', v('got') !== Number(row.dataset.qty));
+  if ('back' in row.dataset && row.querySelector('.calc')) {
+    const lost = Number(row.dataset.max) - v('qty'), l = Number(row.dataset.loss);
+    row.querySelector('.calc').innerHTML = lost ? `<span class="bad">Утеряно ${lost} шт × ${money(l)} = ${money(lost*l)}</span>` : '<span class="good">Всё возвращаете</span>';
+    row.classList.toggle('diff', lost > 0);
+  }
   if (row.dataset.got) {
     const lost = Number(row.dataset.got) - v('good') - v('damaged'), l = Number(row.dataset.loss), dm = Number(row.dataset.dmg);
     row.querySelector('.calc').innerHTML = (lost < 0 ? '<span class="bad">Больше, чем получено</span>' : lost ? `<span class="bad">Утеряно ${lost} шт × ${money(l)} = ${money(lost*l)}</span>` : '<span class="good">Всё на месте</span>')
@@ -289,6 +299,7 @@ document.addEventListener('click', e => {
   else if (a === 'backup') run(async () => { const {text} = await api('backup'); try { await navigator.clipboard.writeText(text); toast('Копия в буфере обмена'); } catch { $('#restore').value = text; $('#restore').select(); toast('Скопируйте текст из поля'); } });
   else if (a === 'restore') { if (armed(x)) run(async () => { await api('restore', {text: $('#restore').value}); await refresh(); toast('Восстановлено'); tab = 'docs'; render(); }); }
   else if (a === 'receive') { doc.receiving = true; render(); }
+  else if (a === 'lost') { const input = x.closest('[data-item]').querySelector('[data-f=qty]'); input.value = 0; changed(input); }
   else if (a === 'copy') navigator.clipboard.writeText(x.dataset.text).then(() => toast('Скопировано'), () => toast('Не удалось скопировать'));
   else if (a === 'cancel') { if (armed(x)) run(async () => { doc = (await api('doc.cancel', {id: doc.id})).doc; await refresh(); render(); }); }
   else if (a === 'delete') { if (armed(x)) run(async () => { S.catalog = (await api('cat.del', {id: form.id})).catalog; pickQty.delete(form.id); form = null; render(); }); }
@@ -300,7 +311,7 @@ function changed(input) {
   if (pick) return setPick(pick, Number(input.value));
   const row = input.closest('[data-item]'); if (!row) return;
   if (row.dataset.max && Number(input.value) > Number(row.dataset.max)) input.value = row.dataset.max;
-  recalc(row); if (row.dataset.qty) acceptBar();
+  recalc(row); if (row.dataset.qty) acceptBar(); if ('back' in row.dataset) returnBar();
 }
 document.addEventListener('change', e => {
   const t = e.target;
