@@ -9,7 +9,7 @@
   const pack = async o => { let s = ''; for (const b of await through(new TextEncoder().encode(JSON.stringify(o)), new CompressionStream('deflate-raw'))) s += String.fromCharCode(b); return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,''); };
   const unpack = async s => JSON.parse(new TextDecoder().decode(await through(Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')), c => c.charCodeAt(0)), new DecompressionStream('deflate-raw'))));
   const FIELDS = ['id','category','name','unit','rent_price','loss_price','damage_price','qty','got','good','damaged','received','claimed'];
-  const DOC = ['id','token','client_name','client_phone','place','issue_date','due_date','deposit','status','accepted_by'];
+  const DOC = ['id','token','client_name','client_phone','place','issue_date','due_date','deposit','status','accepted_by','rev','reopen'];
   const today = () => new Date(Date.now() + 5*3600e3).toISOString().slice(0,10);
   const num = (v, what, min = 0, max = 1e12) => { const n = Number(v || 0); if (!Number.isInteger(n) || n < min || n > max) throw new Error('Неверное число: ' + what); return n; };
 
@@ -34,20 +34,23 @@
   const hash = /#d=([A-Za-z0-9_-]+)/.exec(location.hash);
   async function clientDoc() {
     const d = await openLink(hash[1]), mine = read('posuda-c-' + d.token, {});
+    // склад разрешил изменить: прежняя отметка клиента больше не действует
+    if ((d.rev || 0) > (mine.rev || 0)) { delete mine.claimed; delete mine.reply; }
     if (d.status === 'pending' && mine.got) { d.status = 'with_client'; d.items.forEach(i => i.got = mine.got[i.id]); d.accepted_by = d.client_name; }
     if (d.status === 'with_client' && mine.claimed) { d.status = 'returned'; d.items.forEach(i => i.claimed = mine.claimed[i.id]); }
-    return {...await view(d), reply: mine.reply};
+    return {...await view(d), reply: mine.reply, canReturn: !mine.claimed && (d.status === 'with_client' || !!d.reopen)};
   }
   async function clientApi(action, a) {
     if (action === 'me') { const d = await clientDoc(); return {role:'client', docs:[d], open:d.id}; }
     const d = await clientDoc();
     if (action === 'doc.get') return {doc: d};
+    if (action === 'doc.ask') return {text: `Прошу разрешить изменить отметку по выдаче №${d.id}\n${BASE}#r=${await pack({t:d.token, k:'q'})}`};
     const mine = read('posuda-c-' + d.token, {}), map = {};
     let kind;
     if (action === 'doc.accept') { kind = 'a'; for (const x of a.items) map[x.id] = num(x.got, 'получено'); mine.got = map; }
-    else if (action === 'doc.return') { kind = 'r'; for (const x of a.items) map[x.id] = num(x.qty, 'возврат'); mine.claimed = map; }
+    else if (action === 'doc.return') { if (!d.canReturn) throw new Error('Изменить отметку можно только с разрешения склада'); kind = 'r'; for (const x of a.items) map[x.id] = num(x.qty, 'возврат'); mine.claimed = map; mine.rev = d.rev || 0; }
     else throw new Error('Это действие только для склада');
-    mine.reply = BASE + '#r=' + await pack({t:d.token, k:kind, i:map});
+    mine.reply = BASE + '#r=' + await pack({t:d.token, k:kind, i:map, v:d.rev || 0});
     write('posuda-c-' + d.token, mine);
     return {doc: await clientDoc()};
   }
@@ -113,11 +116,15 @@
       case 'reply': {
         const m = /#r=([A-Za-z0-9_-]+)/.exec(a.text || ''); if (!m) throw new Error('Не вижу ответа клиента: вставьте сообщение целиком');
         const r = await unpack(m[1]), d = db.docs.find(d => d.token === r.t); if (!d) throw new Error('Этот ответ не от ваших документов');
+        if (r.k === 'q') { d.asked = true; return done(d); }
         if (r.k === 'a') accept(db, d, r.i, d.client_name);
-        else { if (!['with_client','returned','closed','closed_debt'].includes(d.status)) throw new Error('Сначала вставьте ответ о приёмке');
-          d.items.forEach(i => i.claimed = num(r.i[i.id], i.name, 0, i.got - i.good - i.damaged)); d.status = 'returned'; }
+        else { if ((r.v || 0) !== (d.rev || 0) || !(d.reopen || d.status === 'with_client' && !d.answered)) { if (d.status !== 'pending') throw new Error('Клиент уже отметил возврат по этой выдаче. Изменить можно после кнопки «Разрешить клиенту изменить»'); }
+          if (!['with_client','returned','closed','closed_debt'].includes(d.status)) throw new Error('Сначала вставьте ответ о приёмке');
+          d.items.forEach(i => i.claimed = num(r.i[i.id], i.name, 0, i.got - i.good - i.damaged)); d.status = 'returned'; d.answered = true; d.reopen = d.asked = false; }
         return done(d);
       }
+      case 'doc.reopen': { const d = find(a.id); if (!['with_client','returned','closed','closed_debt'].includes(d.status)) throw new Error('Сначала клиент должен принять посуду');
+        d.rev = (d.rev || 0) + 1; d.reopen = true; d.asked = false; d.items.forEach(i => i.claimed = null); if (d.status === 'returned') d.status = 'with_client'; return done(d); }
       case 'doc.receive': {
         const d = find(a.id); if (!['with_client','returned','closed','closed_debt'].includes(d.status)) throw new Error('Сначала клиент должен принять посуду');
         for (const i of d.items) {
@@ -126,7 +133,7 @@
           move(db, i.catalog_id, good - i.good);
           Object.assign(i, {good, damaged, received: true, claimed: null, damage_photo: x.damage_photo || ''});
         }
-        d.status = 'closed'; restatus(d); return done(d);
+        d.status = 'closed'; d.answered = true; d.reopen = d.asked = false; restatus(d); return done(d);
       }
       case 'doc.pay': { const d = find(a.id); d.payments.push({amount: num(a.amount,'сумма',1), method: a.method}); restatus(d); return done(d); }
       case 'stats': return stats(db);

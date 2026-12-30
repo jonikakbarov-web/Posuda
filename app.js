@@ -178,13 +178,16 @@ function renderDoc() {
       <label>Ответ клиента<textarea id="reply" rows="2" placeholder="Вставьте сюда сообщение клиента"></textarea></label><div class="btns"><button class="main" data-act="reply">Принять ответ</button></div>
       ${d.status === 'pending' ? '<div class="btns"><button data-act="manual">Клиент принял всё (отметить самому)</button><button class="danger" data-act="cancel">Отменить выдачу</button></div>' : ''}</div>`;
   }
+  if (staff && mode === 'view' && (d.asked || d.status === 'returned' || (d.status.startsWith('closed') && t.lost))) extra = `<div class="card">${d.asked ? '<b class="bad">Клиент просит разрешить изменить отметку</b>' : '<b>Отметка клиента закрыта</b>'}<div class="btns"><button data-act="reopen">Разрешить клиенту изменить</button></div></div>` + extra;
+  if (staff && d.reopen && mode === 'view') extra = `<div class="card"><b>Разрешено. Отправьте клиенту новую ссылку</b>${shareRow(`Можно изменить отметку по выдаче №${d.id}\n${d.share}`, d.client_phone)}<label>Ответ клиента<textarea id="reply" rows="2" placeholder="Вставьте сюда сообщение клиента"></textarea></label><div class="btns"><button class="main" data-act="reply">Принять ответ</button></div></div>` + (d.status === 'with_client' ? '' : extra);
   if (staff && ['with_client','closed','closed_debt'].includes(d.status) && mode === 'view') extra += `<div class="btns"><button data-act="receive">${d.status === 'with_client' ? 'Приёмка возврата' : 'Повторная приёмка'}</button></div>`;
-  if (!staff && d.reply && mode !== 'return') extra = `<div class="card"><b>Отправьте ответ складу</b><div class="mute">Без этого склад не увидит вашу отметку.</div>${shareRow(`Ответ по выдаче №${d.id}\n${d.reply}`)}</div>`;
+  if (!staff && d.reply && mode !== 'return' && !d.reopen) extra = `<div class="card"><b>Отправьте ответ складу</b><div class="mute">Без этого склад не увидит вашу отметку.</div>${shareRow(`Ответ по выдаче №${d.id}\n${d.reply}`)}</div>`;
+  if (!staff && !d.canReturn && (d.status === 'returned' || d.status.startsWith('closed'))) extra += `<div class="card"><b>Отметка сохранена</b><div class="mute">Изменить можно только с разрешения склада.</div><div class="btns"><button data-act="ask">Попросить изменить</button></div><div id="ask"></div></div>`;
   $('#view').innerHTML = `<div class="btns"><button data-act="back" ${staff ? '' : 'hidden'}>← Назад</button></div>${totalsCard(d)}${extra}${mode==='receive'?'<h2>Приёмка возврата</h2>':''}${rows}`;
   if (mode === 'accept') { document.querySelectorAll('[data-item]').forEach(recalc); acceptBar(); }
   else if (mode === 'return') { document.querySelectorAll('[data-item]').forEach(recalc); returnBar(); }
   else if (mode === 'receive') { document.querySelectorAll('[data-item]').forEach(recalc); bar('Принял возврат', () => send('doc.receive', 'Возврат принят'), 'ok'); }
-  else if (!staff && (['with_client','returned'].includes(d.status) || (d.status.startsWith('closed') && t.lost))) bar('Вернуть', () => { doc.returning = true; render(); });
+  else if (!staff && d.canReturn) bar('Вернуть', () => { doc.returning = true; render(); });
 }
 function acceptBar() {
   const diff = [...document.querySelectorAll('[data-item]')].some(r => Number(r.querySelector('[data-f=got]').value) !== Number(r.dataset.qty));
@@ -195,7 +198,7 @@ function acceptBar() {
 }
 function returnBar() {
   let lost = 0; for (const r of document.querySelectorAll('[data-back]')) lost += Number(r.dataset.max) - Number(r.querySelector('[data-f=qty]').value);
-  bar(lost ? `Отправить: утеряно ${lost} шт` : 'Отдал складу', e => { if (!lost || armed(e.currentTarget)) send('doc.return', 'Отправлено складу'); }, lost ? 'main lostbar' : 'main');
+  bar(lost ? `Отправить: утеряно ${lost} шт` : 'Отдал складу', e => { if (armed(e.currentTarget)) send('doc.return', 'Отправлено складу'); }, lost ? 'main lostbar' : 'main');
 }
 function recalc(row) {
   const v = f => Number(row.querySelector(`[data-f=${f}]`)?.value || 0);
@@ -294,10 +297,12 @@ document.addEventListener('click', e => {
   else if (a === 'payform') $('#pay').hidden = !$('#pay').hidden;
   else if (a === 'pay') run(async () => { doc = (await api('doc.pay', {id: doc.id, amount: digits($('#amount').value), method: $('#method').value})).doc; toast('Оплата отмечена'); render(); });
   else if (a === 'send') { $('#act').hidden = false; $('#act').innerHTML = shareRow(actText(doc), doc.client_phone); }
-  else if (a === 'reply') run(async () => { doc = (await api('reply', {text: $('#reply').value})).doc; await refresh(); toast(`Ответ принят: выдача №${doc.id}`); render(); scrollTo(0,0); });
+  else if (a === 'reply') run(async () => { doc = (await api('reply', {text: $('#reply').value})).doc; await refresh(); toast(doc.asked ? `Клиент просит изменить: выдача №${doc.id}` : `Ответ принят: выдача №${doc.id}`); render(); scrollTo(0,0); });
   else if (a === 'manual') { if (armed(x)) run(async () => { doc = (await api('doc.manual', {id: doc.id})).doc; await refresh(); render(); }); }
   else if (a === 'backup') run(async () => { const {text} = await api('backup'); try { await navigator.clipboard.writeText(text); toast('Копия в буфере обмена'); } catch { $('#restore').value = text; $('#restore').select(); toast('Скопируйте текст из поля'); } });
   else if (a === 'restore') { if (armed(x)) run(async () => { await api('restore', {text: $('#restore').value}); await refresh(); toast('Восстановлено'); tab = 'docs'; render(); }); }
+  else if (a === 'ask') run(async () => { const {text} = await api('doc.ask'); $('#ask').innerHTML = shareRow(text); });
+  else if (a === 'reopen') { if (armed(x)) run(async () => { doc = (await api('doc.reopen', {id: doc.id})).doc; await refresh(); render(); scrollTo(0,0); }); }
   else if (a === 'receive') { doc.receiving = true; render(); }
   else if (a === 'lost') { const input = x.closest('[data-item]').querySelector('[data-f=qty]'); input.value = 0; changed(input); }
   else if (a === 'copy') navigator.clipboard.writeText(x.dataset.text).then(() => toast('Скопировано'), () => toast('Не удалось скопировать'));
